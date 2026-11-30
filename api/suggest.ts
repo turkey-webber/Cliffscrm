@@ -108,6 +108,7 @@ Reply with JSON only: {"opener":"...","appointmentAsk":"...","whyNow":"..."}`;
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
       },
+      signal: AbortSignal.timeout(20_000),
       body: JSON.stringify({
         model: "grok-3-mini",
         temperature: 0.3,
@@ -141,13 +142,15 @@ Reply with JSON only: {"opener":"...","appointmentAsk":"...","whyNow":"..."}`;
       });
     }
     const parsed = JSON.parse(match[0]) as {
-      opener?: string;
-      appointmentAsk?: string;
-      whyNow?: string;
+      opener?: unknown;
+      appointmentAsk?: unknown;
+      whyNow?: unknown;
     };
-    const opener = (parsed.opener || local.opener).trim();
-    const appointmentAsk = (parsed.appointmentAsk || local.appointmentAsk).trim();
-    const whyNow = (parsed.whyNow || local.whyNow).trim();
+    const pick = (v: unknown, fallback: string | undefined) =>
+      (typeof v === "string" && v.trim() ? v : fallback || "").trim();
+    const opener = pick(parsed.opener, local.opener);
+    const appointmentAsk = pick(parsed.appointmentAsk, local.appointmentAsk);
+    const whyNow = pick(parsed.whyNow, local.whyNow);
     const blocks = (local.blocks || []).map((b) => {
       if (b.id === "opener") return { ...b, body: opener, source: "grok" };
       if (b.id === "ask") return { ...b, body: appointmentAsk, source: "grok" };

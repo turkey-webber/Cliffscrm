@@ -1,41 +1,64 @@
 import type { ParsedTable } from "./types";
 
-function splitCsvLine(line: string): string[] {
-  const out: string[] = [];
+/**
+ * RFC 4180-style parser: quoted fields may contain the delimiter, doubled quotes
+ * and line breaks (multi-line Notes cells in Q4 exports).
+ */
+export function parseDelimited(text: string, delimiter = ","): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
   let cur = "";
   let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        cur += '"';
-        i++;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
       } else {
-        inQuotes = !inQuotes;
+        cur += ch;
       }
       continue;
     }
-    if (ch === "," && !inQuotes) {
-      out.push(cur.trim());
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(cur.trim());
       cur = "";
-      continue;
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cur.trim());
+      rows.push(row);
+      row = [];
+      cur = "";
+    } else {
+      cur += ch;
     }
-    cur += ch;
   }
-  out.push(cur.trim());
-  return out;
+  if (cur || row.length) {
+    row.push(cur.trim());
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((cell) => cell !== ""));
 }
 
-export function parseCsvText(text: string): ParsedTable {
-  const lines = text
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/)
-    .map((l) => l.trimEnd())
-    .filter((l) => l.trim());
-  if (!lines.length) return { headers: [], rows: [], text };
-  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
-  const rows = lines.slice(1).map(splitCsvLine);
-  return { headers, rows, text };
+function guessDelimiter(text: string): string {
+  const firstLine = text.split(/\r?\n/, 1)[0] || "";
+  const tabs = (firstLine.match(/\t/g) || []).length;
+  const commas = (firstLine.match(/,/g) || []).length;
+  return tabs > commas ? "\t" : ",";
+}
+
+export function parseCsvText(text: string, delimiter?: string): ParsedTable {
+  const clean = text.replace(/^\uFEFF/, "");
+  const rows = parseDelimited(clean, delimiter ?? guessDelimiter(clean));
+  if (!rows.length) return { headers: [], rows: [], text };
+  const headers = rows[0].map((h) => h.toLowerCase());
+  return { headers, rows: rows.slice(1), text };
 }
 
 async function parsePdf(buffer: ArrayBuffer): Promise<ParsedTable> {
@@ -69,6 +92,9 @@ export async function parseFileBytes(
   const lower = name.toLowerCase();
   const mime = mimeType.toLowerCase();
 
+  if (lower.endsWith(".tsv") || mime.includes("tab-separated")) {
+    return parseCsvText(new TextDecoder().decode(buffer), "\t");
+  }
   if (lower.endsWith(".csv") || mime.includes("csv") || mime === "text/plain") {
     return parseCsvText(new TextDecoder().decode(buffer));
   }
@@ -84,9 +110,14 @@ export async function parseFileBytes(
   ) {
     const XLSX = await import("xlsx");
     const wb = XLSX.read(buffer, { type: "array" });
-    const sheet = wb.Sheets[wb.SheetNames[0]];
-    const csv = XLSX.utils.sheet_to_csv(sheet);
-    return parseCsvText(csv);
+    // Use the sheet with the most rows as the table (planners often put a cover tab first);
+    // keep every sheet's text so recall facts can still see the other tabs.
+    const tables = wb.SheetNames.map((name) => parseCsvText(XLSX.utils.sheet_to_csv(wb.Sheets[name]), ","));
+    const best = tables.reduce<ParsedTable | null>(
+      (a, t) => (!a || t.rows.length > a.rows.length ? t : a),
+      null,
+    ) || { headers: [], rows: [], text: "" };
+    return { ...best, text: tables.map((t) => t.text).join("\n") };
   }
   if (lower.endsWith(".docx") || mime.includes("wordprocessingml") || mime.includes("msword")) {
     const mammoth = await import("mammoth");

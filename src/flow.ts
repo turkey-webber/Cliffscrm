@@ -23,13 +23,20 @@ function dueFor(c: Company, dueMap: Map<string, string>): string | undefined {
   return dueMap.get(c.id) || c.nextTouch;
 }
 
-function buildDueMap(wrapUps: WrapUp[]): Map<string, string> {
-  const dueMap = new Map<string, string>();
+/**
+ * Next-touch date per company from its MOST RECENT wrap-up. An older wrap-up's
+ * past-due date must not drag a just-called company back into the queue.
+ */
+export function buildDueMap(wrapUps: WrapUp[]): Map<string, string> {
+  const latest = new Map<string, WrapUp>();
   for (const w of wrapUps) {
-    if (!w.futureDate) continue;
-    const prev = dueMap.get(w.companyId);
-    if (!prev || w.futureDate < prev) dueMap.set(w.companyId, w.futureDate);
+    const prev = latest.get(w.companyId);
+    const at = `${w.resultDate || ""}|${w.createdAt || ""}`;
+    const prevAt = prev ? `${prev.resultDate || ""}|${prev.createdAt || ""}` : "";
+    if (!prev || at > prevAt) latest.set(w.companyId, w);
   }
+  const dueMap = new Map<string, string>();
+  for (const [id, w] of latest) if (w.futureDate) dueMap.set(id, w.futureDate);
   return dueMap;
 }
 

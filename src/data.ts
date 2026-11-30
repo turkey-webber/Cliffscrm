@@ -60,9 +60,15 @@ export function matchCompany(book: Company[], name: string): Company | undefined
   if (!key) return undefined;
   const exact = book.find((c) => normalizeCompanyName(c.name) === key);
   if (exact) return exact;
+  // Fuzzy fallback: one name must contain the other as whole words, and the
+  // shorter side must be specific enough (so "Home" never claims "Home Depot").
   return book.find((c) => {
     const n = normalizeCompanyName(c.name);
-    return n.includes(key) || key.includes(n);
+    if (!n) return false;
+    const shorter = n.length <= key.length ? n : key;
+    const longer = shorter === n ? key : n;
+    if (shorter.length < 4 || (!shorter.includes(" ") && shorter.length < 6)) return false;
+    return ` ${longer} `.includes(` ${shorter} `);
   });
 }
 
@@ -295,3 +301,19 @@ export function resultLabel(result: CallResult): string {
 export function slugId(name: string): string {
   return `imp-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "").slice(0, 40)}-${Math.random().toString(36).slice(2, 6)}`;
 }
+
+/** Clean a phone for dialing: US numbers get +1; extensions become a tel: pause. */
+export function dialTarget(phone: string): { tel: string; e164: string } | null {
+  const m = (phone || "").match(/^(.*?)(?:\s*(?:x|ext\.?|extension)\s*(\d+))?\s*$/i);
+  const main = (m?.[1] || "").replace(/[^\d+]/g, "");
+  const ext = m?.[2] || "";
+  let digits = main.replace(/\D/g, "");
+  if (!digits) return null;
+  if (!main.startsWith("+")) {
+    if (digits.length === 10) digits = `1${digits}`;
+  }
+  if (digits.length < 10) return null;
+  const e164 = `+${digits}`;
+  return { e164, tel: ext ? `${e164},${ext}` : e164 };
+}
+

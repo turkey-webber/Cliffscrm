@@ -12,9 +12,17 @@ export function loadRecall(): RecallStore {
     const raw = localStorage.getItem(RECALL_KEY);
     if (!raw) return emptyRecall();
     const parsed = JSON.parse(raw) as Partial<RecallStore>;
+    // Older versions gave every import a random fact id, so the same fact piled up.
+    const seen = new Set<string>();
+    const facts = (Array.isArray(parsed.facts) ? parsed.facts : []).filter((f) => {
+      const key = `${f.role}|${(f.companyHint || "").toLowerCase().trim()}|${(f.fact || "").trim()}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     return {
       files: Array.isArray(parsed.files) ? parsed.files : [],
-      facts: Array.isArray(parsed.facts) ? parsed.facts : [],
+      facts,
       lastSync: parsed.lastSync ?? null,
       lastImportLog: parsed.lastImportLog ?? "",
     };
@@ -23,8 +31,14 @@ export function loadRecall(): RecallStore {
   }
 }
 
-export function saveRecall(store: RecallStore) {
-  localStorage.setItem(RECALL_KEY, JSON.stringify(store));
+/** Returns false instead of throwing when storage is full or blocked. */
+export function saveRecall(store: RecallStore): boolean {
+  try {
+    localStorage.setItem(RECALL_KEY, JSON.stringify(store));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function upsertRecallFiles(store: RecallStore, files: DropFileMeta[], facts: RecallFact[], log: string): RecallStore {

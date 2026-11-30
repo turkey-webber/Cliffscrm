@@ -4,6 +4,7 @@
  */
 
 import { requireIdentity } from "../cursor/identity";
+import { googleAccessToken } from "../server/google";
 import {
   DEFAULT_NEWSLETTER_PREFS,
   NEWSLETTER_TO,
@@ -130,7 +131,7 @@ export async function GET(request: Request) {
   if (viewer instanceof Response) return viewer;
 
   const url = new URL(request.url);
-  const token = process.env.GOOGLE_DRIVE_ACCESS_TOKEN;
+  const token = await googleAccessToken("drive");
   const prefs = await loadPrefs(token);
   const improveUrl = improveUrlFromRequest(request);
 
@@ -177,7 +178,7 @@ export async function POST(request: Request) {
     body = {};
   }
 
-  const token = process.env.GOOGLE_DRIVE_ACCESS_TOKEN;
+  const token = await googleAccessToken("drive");
   const improveUrl = improveUrlFromRequest(request);
 
   if (body.action === "suggest") {
@@ -192,7 +193,7 @@ export async function POST(request: Request) {
           savedToDrive: false,
           reason: saved.reason,
           prefs,
-          message: "Suggestion applied locally for this response; Drive save needs GOOGLE_DRIVE_ACCESS_TOKEN.",
+          message: "Suggestion applied locally for this response; Drive save needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN.",
         });
       }
     }

@@ -3,6 +3,7 @@ import {
   DEFAULT_POINTS,
   OFFICE,
   companyTypeLabel,
+  dialTarget,
   isDemoCompany,
   is2x,
   isOnTravelList,
@@ -64,7 +65,7 @@ import {
   supportsDirectoryPicker,
 } from "./mpc/localDrop";
 import { parseResumeFromBase64, parseResumeFromFile } from "./mpc/parseResume";
-import { exportBookJson, loadState, parseBookJson, saveState } from "./persist";
+import { exportBookJson, loadState, parseBookJson, saveState, type Persisted } from "./persist";
 import {
   callNoteFields,
   companyRecordFields,
@@ -174,6 +175,12 @@ type UndoState = {
   points: number;
   label: string;
   expires: number;
+  /** Wrap-up created by the save, and the one it replaced (if any). */
+  wrapId: string;
+  previousWrap?: WrapUp;
+  countedCall: boolean;
+  countedVisit: boolean;
+  captureId?: string;
 };
 
 function mapsUrl(stops: Company[]): string {
@@ -703,7 +710,8 @@ function CopySheet({ text, onClose }: { text: string; onClose: () => void }) {
 }
 
 export default function App() {
-  const initial = loadState();
+  // Read storage once on mount — not on every render (the book can be large).
+  const [initial] = useState(loadState);
   const openImprove =
     typeof window !== "undefined" &&
     new URLSearchParams(window.location.search).get("open") === "newsletter-improve";
@@ -734,6 +742,7 @@ export default function App() {
   const [scriptIdx, setScriptIdx] = useState(0);
   const [callsDone, setCallsDone] = useState(initial.callsDone);
   const [visitsDone, setVisitsDone] = useState(initial.visitsDone);
+  const [countsDay, setCountsDay] = useState(initial.countsDay);
   const [importLog, setImportLog] = useState(initial.importLog);
   const [dialer, setDialer] = useState<Dialer>(initial.dialer);
   const [autoDialNext, setAutoDialNext] = useState(initial.autoDialNext !== false);
@@ -772,6 +781,10 @@ export default function App() {
   const [assignCaptureId, setAssignCaptureId] = useState<string | null>(null);
   const [scriptOpen, setScriptOpen] = useState(false);
   const pendingScore = useRef<{ result: CallResult; points: number } | null>(null);
+  const autoDialTimer = useRef<number | undefined>(undefined);
+  const [confirmClear, setConfirmClear] = useState(false);
+  /** Latest book, for async imports that finish after the user kept working. */
+  const companiesRef = useRef<Company[]>([]);
   const [mpcSeenIds, setMpcSeenIds] = useState<string[]>(initial.mpcSeenIds || []);
   const [mpcDropFolderName, setMpcDropFolderName] = useState(initial.mpcDropFolderName || "");
   const [mpcDropHandle, setMpcDropHandle] = useState<FileSystemDirectoryHandle | null>(null);
@@ -798,7 +811,7 @@ export default function App() {
     });
   }, [now]);
   useEffect(() => {
-    saveRecall(recall);
+    if (!saveRecall(recall)) flash("Storage full — recall facts not saved. Export book JSON from More → Import.");
   }, [recall]);
   useEffect(() => {
     if (!toast) return;
@@ -822,7 +835,7 @@ export default function App() {
         if (cancelled) return;
         setApiAvailable(true);
         if (!data.configured || !data.files?.length) return;
-        void onSyncDrive();
+        void onSyncDrive({ silent: true });
       } catch {
         if (!cancelled) setApiAvailable(false);
       }
@@ -862,35 +875,82 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- pull when entering MPC
   }, [tab]);
 
+  companiesRef.current = companies;
   const liveCompanies = useMemo(() => releaseExpiredLocks(companies, now), [companies, now]);
-  const liveUndo = undo && now < undo.expires ? undo : null;
-
-  // Persist raw companies (not lock-filtered live view). Debounce to cut localStorage thrash.
+  const liveUndo = undo && Date.now() < undo.expires ? undo : null;
+  // Hide the undo bar exactly when it expires (the clock only ticks every 15s).
+  const [, forceTick] = useState(0);
   useEffect(() => {
-    const id = window.setTimeout(() => {
-      const result = saveState({
-        companies,
-        myScore,
-        callsDone,
-        visitsDone,
-        importLog,
-        dialer,
-        autoDialNext,
-        wrapUps,
-        captures,
-        mpc,
-        todayMode,
-        newsletterPrefs,
-        mpcSeenIds,
-        mpcDropFolderName,
-        scoutJobs,
-        scoutPrefs,
-        dockOrder,
-      });
-      if (!result.ok) flash(result.error);
-    }, 400);
+    if (!undo) return;
+    const left = undo.expires - Date.now();
+    const t = window.setTimeout(() => {
+      setUndo((u) => (u === undo ? null : u));
+    }, Math.max(0, left));
+    const tick = window.setInterval(() => forceTick((n) => n + 1), 1000);
+    return () => {
+      window.clearTimeout(t);
+      window.clearInterval(tick);
+    };
+  }, [undo]);
+
+  // Daily goals roll over at midnight Central.
+  useEffect(() => {
+    const today = todayIso(new Date(now));
+    if (today === countsDay) return;
+    setCountsDay(today);
+    setCallsDone(0);
+    setVisitsDone(0);
+  }, [now, countsDay]);
+
+  // Persist raw companies (not lock-filtered live view). Debounce to cut localStorage thrash,
+  // but flush immediately when the page is hidden (tel: hand-off, app switch, tab close)
+  // so a just-saved wrap-up is never lost.
+  const persistPayload: Persisted = {
+    companies,
+    myScore,
+    callsDone,
+    visitsDone,
+    importLog,
+    dialer,
+    autoDialNext,
+    wrapUps,
+    captures,
+    mpc,
+    todayMode,
+    newsletterPrefs,
+    mpcSeenIds,
+    mpcDropFolderName,
+    scoutJobs,
+    scoutPrefs,
+    dockOrder,
+    countsDay,
+  };
+  const persistRef = useRef(persistPayload);
+  persistRef.current = persistPayload;
+  const saveDirty = useRef(false);
+  const flushSave = useRef(() => {
+    if (!saveDirty.current) return;
+    saveDirty.current = false;
+    const result = saveState(persistRef.current);
+    if (!result.ok) flash(result.error);
+  });
+  useEffect(() => {
+    saveDirty.current = true;
+    const id = window.setTimeout(() => flushSave.current(), 400);
     return () => window.clearTimeout(id);
-  }, [companies, myScore, callsDone, visitsDone, importLog, dialer, autoDialNext, wrapUps, captures, mpc, todayMode, newsletterPrefs, mpcSeenIds, mpcDropFolderName, scoutJobs, scoutPrefs, dockOrder]);
+  }, [companies, myScore, callsDone, visitsDone, importLog, dialer, autoDialNext, wrapUps, captures, mpc, todayMode, newsletterPrefs, mpcSeenIds, mpcDropFolderName, scoutJobs, scoutPrefs, dockOrder, countsDay]);
+  useEffect(() => {
+    const flush = () => flushSave.current();
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   const active = liveCompanies.find((c) => c.id === activeId) ?? liveCompanies[0];
   const nextList = useMemo(() => buildNextList(liveCompanies, wrapUps), [liveCompanies, wrapUps]);
@@ -1336,6 +1396,7 @@ export default function App() {
       scoutJobs,
       scoutPrefs,
       dockOrder,
+      countsDay,
     };
     const blob = new Blob([exportBookJson(payload)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -1368,6 +1429,7 @@ export default function App() {
       setScoutJobs(next.scoutJobs);
       setScoutPrefs(next.scoutPrefs);
       setDockOrder(normalizeDock(next.dockOrder));
+      setCountsDay(next.countsDay);
       setSkippedIds([]);
       setCarFocusId(null);
       flash(`Imported ${next.companies.length} companies`);
@@ -1460,75 +1522,66 @@ export default function App() {
       summary: `${draft.outcome.replace("_", " ")} · ${resultLabel(lastResult)} · next ${draft.futureDate}`,
       detail: draft.otherResults || draft.otherGoals,
     };
+    const previousWrap = wrapUps.find((w) => w.id === draft.id);
     const nextWraps = [draft, ...wrapUps.filter((w) => w.id !== draft.id)];
     setWrapUps(nextWraps);
     if (draft.outcome !== "skip") {
       setSkippedIds((prev) => prev.filter((id) => id !== draft.companyId));
     }
 
-    let nextCompanies: Company[] = [];
-    setCompanies((prev) => {
-      nextCompanies = prev.map((c) => {
-        if (c.id !== draft.companyId) return c;
-        if (draft.outcome === "skip") {
-          return { ...c, blitzState: "open" as const, lockedBy: undefined, lockUntil: undefined };
-        }
-        // Capture notes land on timeline without burning the dial state unless it was a real dial.
-        if (draft.outcome === "capture") {
-          const noteLine = `${draft.resultDate} · ${CALLER} capture: ${draft.otherResults || draft.outcome}`;
-          return {
-            ...c,
-            lockedBy: undefined,
-            lockUntil: undefined,
-            notes: [c.notes, noteLine].filter(Boolean).join("\n"),
-            timeline: [...(c.timeline || []), { ...event, kind: "capture" }],
-          };
-        }
-        const points = pending?.points ?? scoreFor(lastResult, c, DEFAULT_POINTS);
-        const today = todayIso();
-        // Re-open only when the next touch is due today (or undated callback).
-        // Future-dated callbacks stay "called" until due, so Save & next advances.
-        const reopen =
-          Boolean(draft.futureDate && draft.futureDate <= today) ||
-          (lastResult === "callback" && !draft.futureDate);
-        const noteLine = `${draft.resultDate} · ${CALLER}: ${draft.otherResults || resultLabel(lastResult)}`;
-        const rep = draft.companyRep.trim();
-        const phone = draft.phone.trim();
+    // Build the next book from current state directly. (Reading a value assigned inside a
+    // setState updater is unreliable: React defers updaters once another update is queued,
+    // which left Save & next with an empty queue.)
+    const previousCompany = companies.find((c) => c.id === draft.companyId);
+    const nextCompanies: Company[] = companies.map((c) => {
+      if (c.id !== draft.companyId) return c;
+      if (draft.outcome === "skip") {
+        return { ...c, blitzState: "open" as const, lockedBy: undefined, lockUntil: undefined };
+      }
+      // Capture notes land on timeline without burning the dial state unless it was a real dial.
+      if (draft.outcome === "capture") {
+        const noteLine = `${draft.resultDate} · ${CALLER} capture: ${draft.otherResults || draft.outcome}`;
         return {
           ...c,
-          blitzState: reopen ? ("open" as const) : ("called" as const),
-          lastResult,
-          lastScore: points || undefined,
-          lastCaller: CALLER,
-          lastContacted: draft.resultDate,
-          nextTouch: draft.futureDate,
           lockedBy: undefined,
           lockUntil: undefined,
-          contactName: rep || c.contactName,
-          phone: phone || c.phone,
           notes: [c.notes, noteLine].filter(Boolean).join("\n"),
-          timeline: [...(c.timeline || []), event],
+          timeline: [...(c.timeline || []), { ...event, kind: "capture" }],
         };
-      });
-      return nextCompanies;
-    });
-
-    if (draft.outcome !== "skip" && draft.outcome !== "capture") {
-      const target = liveCompanies.find((c) => c.id === draft.companyId);
-      const points = pending?.points ?? (target ? scoreFor(lastResult, target, DEFAULT_POINTS) : 0);
-      if (points) {
-        setMyScore((s) => s + points);
-        const previous = liveCompanies.find((c) => c.id === draft.companyId);
-        if (previous) {
-          setUndo({
-            companyId: previous.id,
-            previous: structuredClone(previous),
-            points,
-            label: resultLabel(lastResult),
-            expires: Date.now() + 10_000,
-          });
-        }
       }
+      const points = pending?.points ?? scoreFor(lastResult, c, DEFAULT_POINTS);
+      const today = todayIso();
+      // Re-open only when the next touch is due today (or undated callback).
+      // Future-dated callbacks stay "called" until due, so Save & next advances.
+      const reopen =
+        Boolean(draft.futureDate && draft.futureDate <= today) ||
+        (lastResult === "callback" && !draft.futureDate);
+      const noteLine = `${draft.resultDate} · ${CALLER}: ${draft.otherResults || resultLabel(lastResult)}`;
+      const rep = draft.companyRep.trim();
+      const phone = draft.phone.trim();
+      return {
+        ...c,
+        blitzState: reopen ? ("open" as const) : ("called" as const),
+        lastResult,
+        lastScore: points || undefined,
+        lastCaller: CALLER,
+        lastContacted: draft.resultDate,
+        nextTouch: draft.futureDate,
+        lockedBy: undefined,
+        lockUntil: undefined,
+        contactName: rep || c.contactName,
+        phone: phone || c.phone,
+        notes: [c.notes, noteLine].filter(Boolean).join("\n"),
+        timeline: [...(c.timeline || []), event],
+      };
+    });
+    setCompanies(nextCompanies);
+
+    const realCall = draft.outcome !== "skip" && draft.outcome !== "capture";
+    let points = 0;
+    if (realCall) {
+      points = pending?.points ?? (previousCompany ? scoreFor(lastResult, previousCompany, DEFAULT_POINTS) : 0);
+      if (points) setMyScore((s) => s + points);
       setCallsDone((n) => n + 1);
     }
     const visitCounted =
@@ -1537,6 +1590,21 @@ export default function App() {
       /face\s*to\s*face/i.test(draft.callType) ||
       /\barrived\b|\bon[- ]?site\b|\bvisit\b/i.test(`${draft.otherResults} ${draft.otherGoals}`);
     if (visitCounted) setVisitsDone((n) => n + 1);
+    // Every real save can be undone for 10s: company, wrap-up, score and counters.
+    if (realCall && previousCompany) {
+      setUndo({
+        companyId: previousCompany.id,
+        previous: structuredClone(previousCompany),
+        points,
+        label: resultLabel(lastResult),
+        expires: Date.now() + 10_000,
+        wrapId: draft.id,
+        previousWrap,
+        countedCall: true,
+        countedVisit: visitCounted,
+        captureId: draft.captureId,
+      });
+    }
     if (draft.captureId) {
       setCaptures((prev) =>
         prev.map((cap) => (cap.id === draft.captureId ? { ...cap, status: "done" as const } : cap)),
@@ -1571,8 +1639,12 @@ export default function App() {
         setActiveId(nxt.company.id);
         setTab("today");
         setTodayMode("desk");
-        if (autoDialNext && nxt.company.phone) {
-          window.setTimeout(() => dial(nxt.company), 280);
+        if (autoDialNext && nxt.company.phone && dialer !== "google_voice") {
+          autoDialTimer.current = window.setTimeout(() => dial(nxt.company), 280);
+        } else if (autoDialNext && nxt.company.phone) {
+          // Browsers block Google Voice pop-ups that are not a direct tap.
+          claim(nxt.company.id);
+          flash(`Next: ${nxt.company.name} — tap Dial for Google Voice`);
         } else if (!nxt.company.phone) {
           flash(`Next: ${nxt.company.name} — no phone`);
         } else {
@@ -1699,24 +1771,40 @@ export default function App() {
 
   function undoLast() {
     if (!liveUndo) return;
-    setCompanies((prev) => prev.map((c) => (c.id === liveUndo.companyId ? liveUndo.previous : c)));
-    setMyScore((s) => Math.max(0, s - liveUndo.points));
-    setActiveId(liveUndo.companyId);
+    const u = liveUndo;
+    window.clearTimeout(autoDialTimer.current);
+    setCompanies((prev) => prev.map((c) => (c.id === u.companyId ? u.previous : c)));
+    setWrapUps((prev) => {
+      const rest = prev.filter((w) => w.id !== u.wrapId);
+      return u.previousWrap ? [u.previousWrap, ...rest] : rest;
+    });
+    setMyScore((s) => Math.max(0, s - u.points));
+    if (u.countedCall) setCallsDone((n) => Math.max(0, n - 1));
+    if (u.countedVisit) setVisitsDone((n) => Math.max(0, n - 1));
+    if (u.captureId) {
+      setCaptures((prev) =>
+        prev.map((cap) => (cap.id === u.captureId ? { ...cap, status: "inbox" as const } : cap)),
+      );
+    }
+    setActiveId(u.companyId);
     setUndo(null);
-    flash("Undone");
+    flash("Undone — wrap-up removed");
   }
 
   function dial(c: Company) {
     claim(c.id);
-    if (!c.phone) {
+    const target = dialTarget(c.phone);
+    if (!target) {
       flash("No phone on file — add it only if they gave it");
       openContactEdit(c);
       return;
     }
+    // Save now: tel: hands off to the phone app and the page may be suspended.
+    flushSave.current();
     if (dialer === "google_voice") {
-      window.open(`https://voice.google.com/u/0/calls?a=nc,%2B${c.phone.replace(/\D/g, "")}`, "_blank");
+      window.open(`https://voice.google.com/u/0/calls?a=nc,%2B${target.e164.slice(1)}`, "_blank");
     } else {
-      window.location.href = `tel:${c.phone}`;
+      window.location.href = `tel:${target.tel}`;
     }
   }
 
@@ -1890,7 +1978,10 @@ export default function App() {
     }
   }
 
-  function applyImportResult(result: Awaited<ReturnType<typeof ingestBrowserFiles>>) {
+  function applyImportResult(
+    result: Awaited<ReturnType<typeof ingestBrowserFiles>>,
+    opts?: { silent?: boolean },
+  ) {
     const dossierMap: Record<string, CompanyDossier> = {};
     const withDossiers = result.companies.map((c) => {
       if (c.blitzState === "dnc") return c;
@@ -1902,6 +1993,11 @@ export default function App() {
     setDossierById((prev) => ({ ...prev, ...dossierMap }));
     setImportLog(result.log);
     setRecall((prev) => upsertRecallFiles(prev, result.files, result.facts, result.log));
+    if (opts?.silent) {
+      // Background launch sync: refresh the book without pulling the user off their screen.
+      if (result.imported || result.facts.length) flash(`Drive sync · ${result.log}`);
+      return;
+    }
     if (withDossiers[0]) setActiveId(withDossiers[0].id);
     flash(
       result.imported
@@ -1918,8 +2014,11 @@ export default function App() {
   async function onManualFiles(files: FileList) {
     setImportBusy("manual");
     try {
-      const real = companies.filter((c) => !isDemoCompany(c));
-      applyImportResult(await ingestBrowserFiles(files, real, recall.facts, classifyImport));
+      applyImportResult(
+        await ingestBrowserFiles(files, [], recall.facts, classifyImport, () =>
+          companiesRef.current.filter((c) => !isDemoCompany(c)),
+        ),
+      );
     } catch (e) {
       flash(e instanceof Error ? e.message : "Import failed");
     } finally {
@@ -1927,7 +2026,7 @@ export default function App() {
     }
   }
 
-  async function onSyncDrive() {
+  async function onSyncDrive(opts?: { silent?: boolean }) {
     setImportBusy("drive");
     try {
       const res = await fetch("/api/drop-sync", {
@@ -1967,8 +2066,13 @@ export default function App() {
         flash(data.message || "No files in Grok Drop");
         return;
       }
-      const real = companies.filter((c) => !isDemoCompany(c));
-      applyImportResult(await ingestDrivePayload(data.files, real, recall.facts, classifyImport));
+      // Merge into the book as it is NOW — the download can take a while and the user
+      // may have saved wrap-ups meanwhile.
+      const result = await ingestDrivePayload(data.files, [], recall.facts, classifyImport, () =>
+        companiesRef.current.filter((c) => !isDemoCompany(c)),
+      );
+      applyImportResult(result, opts);
+      if (data.message) flash(data.message);
     } catch (e) {
       flash(e instanceof Error ? e.message : "Drive sync failed");
     } finally {
@@ -2014,10 +2118,12 @@ export default function App() {
     ]
       .filter(Boolean)
       .join(" · ");
+    // Automatic sources (inbox, Drive, watched folder) must not inherit whatever is typed in the form.
+    const fromForm = input.source === "paste" || input.source === "camera" || input.source === "file";
     const candidate = buildCandidate({
-      name: input.name || mpcForm.name,
-      trade: input.trade || mpcForm.trade,
-      note: noteBits || mpcForm.note,
+      name: input.name || (fromForm ? mpcForm.name : ""),
+      trade: input.trade || (fromForm ? mpcForm.trade : ""),
+      note: noteBits || (fromForm ? mpcForm.note : ""),
       resumeText,
       book: liveCompanies,
     });
@@ -2204,7 +2310,11 @@ export default function App() {
       for (const item of resumes) {
         const parsed = await parseResumeFromBase64(item.contentBase64, item.name, item.mimeType);
         if (!parsed.text.trim()) continue;
-        const seenId = item.source === "gmail" ? `gmail:${item.messageId || item.id}` : `drive:${item.id}`;
+        // Must match the keys the server checks: gmail:<messageId>, drive:<driveFileId>.
+        const seenId =
+          item.source === "gmail"
+            ? `gmail:${item.messageId || item.id}`
+            : `drive:${item.id.replace(/^drive-/, "")}`;
         ingestResumeCandidate({
           resumeText: parsed.text,
           note: [item.subject, item.from, item.name].filter(Boolean).join(" · "),
@@ -4203,20 +4313,6 @@ export default function App() {
                 Skip
               </button>
             </div>
-            {liveUndo && (
-              <div className="undo-bar">
-                <span>
-                  +{liveUndo.points} {liveUndo.label} · undo {Math.ceil((liveUndo.expires - now) / 1000)}s
-                </span>
-                <button
-                  className="btn btn-ghost"
-                  style={{ background: "rgba(255,255,255,0.15)", color: "white" }}
-                  onClick={undoLast}
-                >
-                  Undo
-                </button>
-              </div>
-            )}
             <button
               className="btn btn-ghost btn-block"
               style={{ marginTop: "0.65rem" }}
@@ -4342,8 +4438,16 @@ export default function App() {
           ))}
         </div>
         <button
-          className="btn btn-ghost btn-block"
+          className={confirmClear ? "btn btn-primary btn-block" : "btn btn-ghost btn-block"}
           onClick={() => {
+            // Two taps: the first arms it for 5s, the second clears.
+            if (!confirmClear) {
+              setConfirmClear(true);
+              window.setTimeout(() => setConfirmClear(false), 5000);
+              flash("Tap again to erase the whole book (export first if unsure)");
+              return;
+            }
+            setConfirmClear(false);
             setCompanies([]);
             setActiveId("");
             setWrapUps([]);
@@ -4354,10 +4458,13 @@ export default function App() {
             setVisitsDone(0);
             setImportLog("Book cleared — import from Grok Drop");
             setRecall(emptyRecall());
+            setMpcSeenIds([]);
+            setScoutJobs([]);
+            setUndo(null);
             flash("Book cleared");
           }}
         >
-          Clear book
+          {confirmClear ? "Tap again to clear book" : "Clear book"}
         </button>
       </>
     );
@@ -6000,6 +6107,22 @@ export default function App() {
         </p>
       </nav>
 
+      {/* Undo floats above every view — the desk, car and dialer all save wrap-ups. */}
+      {liveUndo && (
+        <div className="undo-bar undo-float" role="status">
+          <span>
+            {liveUndo.points ? `+${liveUndo.points} ` : ""}
+            {liveUndo.label} · undo {Math.max(0, Math.ceil((liveUndo.expires - Date.now()) / 1000))}s
+          </span>
+          <button
+            className="btn btn-ghost"
+            style={{ background: "rgba(255,255,255,0.15)", color: "white" }}
+            onClick={undoLast}
+          >
+            Undo
+          </button>
+        </div>
+      )}
       {toast && <div className="toast">{toast}</div>}
       {copySheet && <CopySheet text={copySheet} onClose={() => setCopySheet(null)} />}
       {scriptOpen && (

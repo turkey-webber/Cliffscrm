@@ -9,6 +9,7 @@
  */
 
 import { requireIdentity, requireTeamRole } from "../cursor/identity";
+import { bytesToBase64, googleAccessToken, googleFetch } from "../server/google";
 
 type DriveFile = {
   id: string;
@@ -47,7 +48,7 @@ function requireDriveOperator(identity: Exclude<Awaited<ReturnType<typeof requir
     return json({ error: "forbidden", reason: "person_required" }, 403);
   }
   // Team apps: admins only. Private apps: no teamRole — allow the signed-in person (solo private owner).
-  if (identity.appVisibility === "team" || identity.teamId != null) {
+  if (identity.appVisibility === "team") {
     const admin = requireTeamRole(identity, ["admin"]);
     if (admin instanceof Response) return admin;
   }
@@ -55,14 +56,11 @@ function requireDriveOperator(identity: Exclude<Awaited<ReturnType<typeof requir
 }
 
 async function driveFetch(path: string, token: string, init?: RequestInit) {
-  return fetch(`https://www.googleapis.com/drive/v3${path}`, {
-    ...init,
-    headers: {
-      ...(init?.headers || {}),
-      authorization: `Bearer ${token}`,
-    },
-  });
+  return googleFetch(`https://www.googleapis.com/drive/v3${path}`, token, init);
 }
+
+/** Keep the JSON response under typical serverless body limits (~4.5 MB). */
+const MAX_SYNC_BYTES = 3_500_000;
 
 async function resolveFolderId(token: string): Promise<string | null> {
   const configuredId = process.env.GOOGLE_DROP_FOLDER_ID;
@@ -85,7 +83,7 @@ async function listFolder(token: string, folderId: string): Promise<DriveFile[]>
   const out: DriveFile[] = [];
   let pageToken = "";
   do {
-    const url = `/files?q=${q}&fields=${fields}&pageSize=100&orderBy=modifiedTime desc${pageToken ? `&pageToken=${pageToken}` : ""}`;
+    const url = `/files?q=${q}&fields=${encodeURIComponent(fields)}&pageSize=100&orderBy=${encodeURIComponent("modifiedTime desc")}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
     const res = await driveFetch(url, token);
     if (!res.ok) throw new Error(`Drive list failed (${res.status})`);
     const data = (await res.json()) as { files?: DriveFile[]; nextPageToken?: string };
@@ -173,10 +171,8 @@ async function downloadFile(
   }
   if (!res.ok) return null;
   const buf = new Uint8Array(await res.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]);
   return {
-    contentBase64: btoa(binary),
+    contentBase64: bytesToBase64(buf),
     mimeType: exportAs || file.mimeType,
   };
 }
@@ -233,11 +229,11 @@ export async function GET(request: Request) {
   const viewer = await requireViewer(request);
   if (viewer instanceof Response) return viewer;
 
-  const token = process.env.GOOGLE_DRIVE_ACCESS_TOKEN;
+  const token = await googleAccessToken("drive");
   if (!token) {
     return json({
       configured: false,
-      message: "Drive sync needs GOOGLE_DRIVE_ACCESS_TOKEN (and usually GOOGLE_DROP_FOLDER_ID). Manual import still works.",
+      message: "Drive sync needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN (or a short-lived GOOGLE_DRIVE_ACCESS_TOKEN). Manual import still works.",
       files: [],
     });
   }
@@ -269,11 +265,11 @@ export async function POST(request: Request) {
   const viewer = await requireViewer(request);
   if (viewer instanceof Response) return viewer;
 
-  const token = process.env.GOOGLE_DRIVE_ACCESS_TOKEN;
+  const token = await googleAccessToken("drive");
   if (!token) {
     return json({
       configured: false,
-      message: "Drive sync needs GOOGLE_DRIVE_ACCESS_TOKEN. Use manual upload until the secret is set.",
+      message: "Drive sync needs GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN. Use manual upload until they are set.",
       files: [],
     });
   }
@@ -314,9 +310,22 @@ export async function POST(request: Request) {
     }
     const listed = await listFolderTree(token, folderId);
     const downloads = [];
+    const skippedForSize: string[] = [];
+    let totalBytes = 0;
     for (const file of pickSyncFiles(listed, 30)) {
+      // Files are sorted by importance, so the ones dropped for size are the least important.
+      const declared = file.size ? Number(file.size) : 0;
+      if (declared && totalBytes + (declared * 4) / 3 > MAX_SYNC_BYTES) {
+        skippedForSize.push(file.name);
+        continue;
+      }
       const got = await downloadFile(token, file);
       if (!got) continue;
+      if (totalBytes + got.contentBase64.length > MAX_SYNC_BYTES) {
+        skippedForSize.push(file.name);
+        continue;
+      }
+      totalBytes += got.contentBase64.length;
       downloads.push({
         id: file.id,
         name: file.name,
@@ -326,7 +335,16 @@ export async function POST(request: Request) {
         contentBase64: got.contentBase64,
       });
     }
-    return json({ configured: true, folderId, recursive: true, files: downloads });
+    return json({
+      configured: true,
+      folderId,
+      recursive: true,
+      files: downloads,
+      skippedForSize,
+      message: skippedForSize.length
+        ? `Skipped ${skippedForSize.length} large file(s) — import them by hand: ${skippedForSize.slice(0, 5).join(", ")}`
+        : undefined,
+    });
   } catch (e) {
     return json({ configured: true, error: e instanceof Error ? e.message : "Drive error", files: [] }, 500);
   }

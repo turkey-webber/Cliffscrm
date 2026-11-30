@@ -1,49 +1,12 @@
 import { slugId, type Company, type CompanyBadge } from "./data";
-
-function splitCsvLine(line: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        cur += '"';
-        i++;
-      } else {
-        inQuotes = !inQuotes;
-      }
-      continue;
-    }
-    if (ch === "," && !inQuotes) {
-      out.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  out.push(cur.trim());
-  return out;
-}
+import { normalizeDate } from "./dates";
+import { todayIso } from "./wrapup";
+import { col } from "./import/columns";
+import { parseCsvText } from "./import/parse";
 
 function parseCsv(text: string): { headers: string[]; rows: string[][] } {
-  const lines = text
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (!lines.length) return { headers: [], rows: [] };
-  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
-  const rows = lines.slice(1).map(splitCsvLine);
+  const { headers, rows } = parseCsvText(text);
   return { headers, rows };
-}
-
-function col(headers: string[], row: string[], names: string[]): string {
-  for (const name of names) {
-    const idx = headers.findIndex((h) => h === name || h.includes(name));
-    if (idx >= 0 && row[idx]) return row[idx].trim();
-  }
-  return "";
 }
 
 function badgesFromRow(headers: string[], row: string[]): CompanyBadge[] {
@@ -89,12 +52,12 @@ export function companiesFromCsv(text: string, fileName: string): { companies: C
       contactTitle,
       territory,
       badges: badgesFromRow(headers, row),
-      lastBilled: lastBilled || undefined,
+      lastBilled: normalizeDate(lastBilled) || lastBilled || undefined,
       research: researchFact
         ? [
             {
               source: fileName,
-              date: new Date().toISOString().slice(0, 10),
+              date: todayIso(),
               fact: researchFact,
             },
           ]

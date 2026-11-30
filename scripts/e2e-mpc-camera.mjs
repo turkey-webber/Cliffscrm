@@ -4,7 +4,6 @@
  */
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
-import path from "node:path";
 
 const BASE = process.env.APP_URL || "http://127.0.0.1:5173";
 const PAGE1 = "/opt/cursor/artifacts/test-resumes/page1.jpg";

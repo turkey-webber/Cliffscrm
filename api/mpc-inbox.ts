@@ -4,7 +4,8 @@
  * Also reuses GOOGLE_DROP_FOLDER_ID / Grok Drop for resume-named PDFs sitting in Drop.
  */
 
-import { requireIdentity } from "../cursor/identity";
+import { requireIdentity, requireTeamRole } from "../cursor/identity";
+import { bytesToBase64, googleAccessToken, googleFetch } from "../server/google";
 
 const RESUME_MIME =
   /pdf|word|officedocument\.wordprocessing|msword|text\/plain|image\/(jpeg|png|webp|heic)/i;
@@ -17,26 +18,31 @@ function json(data: unknown, status = 200) {
   });
 }
 
-function gmailToken(): string | undefined {
-  return process.env.GOOGLE_GMAIL_ACCESS_TOKEN || process.env.GOOGLE_DRIVE_ACCESS_TOKEN;
-}
+/** Inline signature logos and pasted pictures — never resumes. */
+const NOT_RESUME_NAME = /^(image\d*|outlook-|logo|signature|banner|icon|facebook|linkedin|twitter|instagram)/i;
+const MIN_RESUME_BYTES = 8_000;
 
-function driveToken(): string | undefined {
-  return process.env.GOOGLE_DRIVE_ACCESS_TOKEN || process.env.GOOGLE_GMAIL_ACCESS_TOKEN;
-}
-
+/** Named like a resume (document types only; photos need resume words in the name). */
 function looksResumeName(name: string): boolean {
   const n = name.toLowerCase();
   if (/contact\s*summary|sales\s*planner|blitz|territory|inbox\.csv/i.test(n)) return false;
-  if (/resume|cv|curriculum|candidate|mpc|talent|associate/i.test(n) && RESUME_NAME.test(n)) return true;
-  return RESUME_NAME.test(n) && !/planner|summary|export|report|invoice|screenshot/i.test(n);
+  if (NOT_RESUME_NAME.test(n)) return false;
+  const resumeWords = /resume|résumé|\bcv\b|curriculum|candidate|mpc|talent|associate/i.test(n);
+  if (resumeWords && RESUME_NAME.test(n)) return true;
+  // Unlabelled files: only documents, never images.
+  return /\.(pdf|docx?)$/i.test(n) && !/planner|summary|export|report|invoice|screenshot|receipt|statement/i.test(n);
 }
 
+/** Candidate resumes are personal data: on a team app only admins may pull the inbox. */
 async function requireViewer(request: Request) {
   const identity = await requireIdentity(request);
   if (identity instanceof Response) return identity;
   if (identity.kind !== "person") {
     return json({ error: "unauthorized", reason: "person_required" }, 403);
+  }
+  if (identity.appVisibility === "team") {
+    const admin = requireTeamRole(identity, ["admin"]);
+    if (admin instanceof Response) return admin;
   }
   return identity;
 }
@@ -61,9 +67,9 @@ function b64urlToBase64(data: string): string {
 
 async function listGmailResumes(token: string, seenIds: Set<string>) {
   const q = encodeURIComponent("has:attachment newer_than:30d -in:chats -in:spam -in:trash");
-  const list = await fetch(
+  const list = await googleFetch(
     `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${q}&maxResults=20`,
-    { headers: { authorization: `Bearer ${token}` } },
+    token,
   );
   if (!list.ok) {
     return {
@@ -88,9 +94,9 @@ async function listGmailResumes(token: string, seenIds: Set<string>) {
 
   for (const msg of listed.messages || []) {
     if (seenIds.has(`gmail:${msg.id}`)) continue;
-    const full = await fetch(
+    const full = await googleFetch(
       `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=full`,
-      { headers: { authorization: `Bearer ${token}` } },
+      token,
     );
     if (!full.ok) continue;
     const data = (await full.json()) as {
@@ -107,15 +113,19 @@ async function listGmailResumes(token: string, seenIds: Set<string>) {
     for (const part of parts) {
       const name = part.filename || "attachment";
       const mime = part.mimeType || "";
-      if (!looksResumeName(name) && !RESUME_MIME.test(mime)) continue;
-      if (!looksResumeName(name) && !/resume|cv|candidate|mpc/i.test(`${subject} ${name}`)) {
-        // still accept pdf/docx attachments on short threads (typical forward)
-        if (!/\.(pdf|docx?)$/i.test(name)) continue;
-      }
+      if (!RESUME_MIME.test(mime) && !RESUME_NAME.test(name)) continue;
+      if (NOT_RESUME_NAME.test(name)) continue;
+      // Tiny files are inline logos / signature images, not resumes.
+      if ((part.body?.size || 0) > 0 && (part.body?.size || 0) < MIN_RESUME_BYTES) continue;
+      const isImage = /^image\//i.test(mime) || /\.(jpe?g|png|webp|heic)$/i.test(name);
+      const resumeContext = /resume|résumé|\bcv\b|candidate|mpc|applicant/i.test(`${subject} ${name}`);
+      // Photos only when the email or file says it is a resume; documents when named like one
+      // or forwarded with resume words in the subject.
+      if (isImage ? !resumeContext : !looksResumeName(name) && !resumeContext) continue;
       if (!part.body?.attachmentId) continue;
-      const att = await fetch(
+      const att = await googleFetch(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}/attachments/${part.body.attachmentId}`,
-        { headers: { authorization: `Bearer ${token}` } },
+        token,
       );
       if (!att.ok) continue;
       const attData = (await att.json()) as { data?: string };
@@ -142,9 +152,7 @@ async function listDriveResumes(token: string, seenIds: Set<string>) {
   const folderId = process.env.GOOGLE_DROP_FOLDER_ID;
   const FOLDER_MIME = "application/vnd.google-apps.folder";
   async function driveFetch(path: string) {
-    return fetch(`https://www.googleapis.com/drive/v3${path}`, {
-      headers: { authorization: `Bearer ${token}` },
-    });
+    return googleFetch(`https://www.googleapis.com/drive/v3${path}`, token);
   }
   async function resolveFolder(): Promise<string | null> {
     if (folderId) return folderId;
@@ -177,18 +185,17 @@ async function listDriveResumes(token: string, seenIds: Set<string>) {
   for (const f of data.files || []) {
     if (f.mimeType === FOLDER_MIME) continue;
     if (!looksResumeName(f.name)) continue;
-    if (seenIds.has(`drive:${f.id}`)) continue;
+    // Accept the old client key ("drive:drive-<id>") too, so nothing re-downloads after upgrade.
+    if (seenIds.has(`drive:${f.id}`) || seenIds.has(`drive:drive-${f.id}`)) continue;
     const dl = await driveFetch(`/files/${f.id}?alt=media`);
     if (!dl.ok) continue;
     const buf = new Uint8Array(await dl.arrayBuffer());
-    let binary = "";
-    for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]);
     out.push({
       id: `drive-${f.id}`,
       source: "drive" as const,
       name: f.name,
       mimeType: f.mimeType,
-      contentBase64: btoa(binary),
+      contentBase64: bytesToBase64(buf),
       receivedAt: f.modifiedTime,
     });
   }
@@ -196,16 +203,16 @@ async function listDriveResumes(token: string, seenIds: Set<string>) {
 }
 
 export async function GET(request: Request) {
-  const token = gmailToken();
   const viewer = await requireViewer(request);
   if (viewer instanceof Response) return viewer;
+  const token = await googleAccessToken("gmail");
 
   return json({
     configured: Boolean(token),
     mailbox: "cliffsgrokbox@gmail.com",
     message: token
       ? "POST { action: \"pull\" } to ingest forwarded resume attachments"
-      : "Set GOOGLE_GMAIL_ACCESS_TOKEN (gmail.readonly) to ingest cliffsgrokbox forwards",
+      : "Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN (gmail.readonly) to ingest cliffsgrokbox forwards",
   });
 }
 
@@ -221,8 +228,8 @@ export async function POST(request: Request) {
   }
 
   const seen = new Set(Array.isArray(body.seenIds) ? body.seenIds.map(String) : []);
-  const gToken = gmailToken();
-  const dToken = driveToken();
+  const gToken = await googleAccessToken("gmail");
+  const dToken = await googleAccessToken("drive");
 
   if (!gToken && !dToken) {
     return json({

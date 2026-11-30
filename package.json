@@ -11,7 +11,9 @@
     "test:api": "newman run postman/collections/cliffscrm-apis.postman_collection.json -e postman/environments/local.postman_environment.json --color off",
     "test:api:ci": "newman run postman/collections/cliffscrm-apis.postman_collection.json -e postman/environments/local.postman_environment.json --reporters cli,junit --reporter-junit-export postman/reports/junit.xml --color off",
     "test:mpc": "node scripts/test-mpc-retention.mjs",
-    "test:persist": "node scripts/test-persist-prune.mjs"
+    "test:persist": "node scripts/test-persist-prune.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc -b"
   },
   "dependencies": {
     "mammoth": "^1.13.0",
@@ -19,7 +21,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tesseract.js": "^5.1.1",
-    "xlsx": "^0.18.5"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
@@ -30,6 +32,7 @@
     "oxlint": "^1.90.0",
     "playwright": "^1.65.0",
     "typescript": "~7.0.2",
-    "vite": "^8.3.6"
+    "vite": "^8.3.6",
+    "vitest": "^5.1.2"
   }
 }

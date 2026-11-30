@@ -1027,6 +1027,17 @@ textarea { min-height: 6.5rem; resize: vertical; }
   max-width: min(90vw, 24rem);
   text-align: center;
 }
+.undo-float {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(8.6rem + var(--safe-bottom));
+  width: min(26rem, calc(100% - 2rem));
+  z-index: 31;
+}
+.app-shell.has-daybar .undo-float {
+  bottom: calc(15.95rem + var(--safe-bottom));
+}
 .app-shell.has-daybar .toast {
   bottom: calc(12.75rem + var(--safe-bottom));
 }

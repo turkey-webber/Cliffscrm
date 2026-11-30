@@ -5,6 +5,10 @@
 import { OFFICE, matchCompany, type Company } from "./data";
 import type { CaptureItem, WrapUp } from "./wrapup";
 import { todayIso } from "./wrapup";
+import { normalizeDate } from "./dates";
+import { findColumn } from "./import/columns";
+import { mergeNotes } from "./import/merge";
+import { parseCsvText } from "./import/parse";
 
 const DAY_MS = 1000 * 60 * 60 * 24;
 
@@ -189,32 +193,6 @@ export function buildDailyReportText(opts: {
   return lines.join("\n");
 }
 
-function splitCsvLine(line: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        cur += '"';
-        i++;
-      } else {
-        inQuotes = !inQuotes;
-      }
-      continue;
-    }
-    if (ch === "," && !inQuotes) {
-      out.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  out.push(cur.trim());
-  return out;
-}
-
 /**
  * CliffMover day-plan CSV:
  * company,contact,phone,address,territory,last contact,last billed,notes,date,time,type
@@ -223,21 +201,9 @@ export function applyCliffMoverDayPlan(
   book: Company[],
   csvText: string,
 ): { companies: Company[]; imported: number; message: string } {
-  const lines = csvText
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length < 2) return { companies: book, imported: 0, message: "CSV needs a header and rows" };
-
-  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
-  const idx = (names: string[]) => {
-    for (const n of names) {
-      const i = headers.findIndex((h) => h === n || h.includes(n));
-      if (i >= 0) return i;
-    }
-    return -1;
-  };
+  const { headers, rows } = parseCsvText(csvText);
+  if (!headers.length || !rows.length) return { companies: book, imported: 0, message: "CSV needs a header and rows" };
+  const idx = (names: string[]) => findColumn(headers, names);
   const iCompany = idx(["company"]);
   if (iCompany < 0) return { companies: book, imported: 0, message: "Missing company column" };
 
@@ -256,8 +222,7 @@ export function applyCliffMoverDayPlan(
   let imported = 0;
   let order = 1;
 
-  for (const line of lines.slice(1)) {
-    const row = splitCsvLine(line);
+  for (const row of rows) {
     const name = (row[iCompany] || "").trim();
     if (!name || /^missing$/i.test(name)) continue;
     const contact = iContact >= 0 ? row[iContact] : "";
@@ -294,11 +259,11 @@ export function applyCliffMoverDayPlan(
               phone: clean(phone) || c.phone,
               address: clean(address) || c.address,
               territory: clean(territory) || c.territory,
-              lastContacted: clean(lastContacted) || c.lastContacted,
-              lastBilled: clean(lastBilled) || c.lastBilled,
+              lastContacted: normalizeDate(clean(lastContacted)) || c.lastContacted,
+              lastBilled: normalizeDate(clean(lastBilled)) || clean(lastBilled) || c.lastBilled,
               plannerOrder: order,
-              nextTouch: clean(date) || c.nextTouch || todayIso(),
-              notes: [c.notes, plannerNote].filter(Boolean).join("\n"),
+              nextTouch: normalizeDate(clean(date)) || c.nextTouch || todayIso(),
+              notes: mergeNotes(c.notes, plannerNote),
               blitzState: c.blitzState === "dnc" ? "dnc" : "open",
             }
           : c,
@@ -315,13 +280,13 @@ export function applyCliffMoverDayPlan(
         contactTitle: "",
         territory: clean(territory),
         badges: ["prospect"],
-        lastBilled: clean(lastBilled) || undefined,
-        lastContacted: clean(lastContacted) || undefined,
+        lastBilled: normalizeDate(clean(lastBilled)) || clean(lastBilled) || undefined,
+        lastContacted: normalizeDate(clean(lastContacted)),
         research: [],
         notes: plannerNote,
         blitzState: "open",
         plannerOrder: order,
-        nextTouch: clean(date) || todayIso(),
+        nextTouch: normalizeDate(clean(date)) || todayIso(),
         inBook: false,
         fromPlanner: true,
       });

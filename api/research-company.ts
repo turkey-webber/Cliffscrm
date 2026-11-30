@@ -128,6 +128,7 @@ Reply JSON only:
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
       },
+      signal: AbortSignal.timeout(20_000),
       body: JSON.stringify({
         model: "grok-3-mini",
         temperature: 0.25,
@@ -159,18 +160,19 @@ Reply JSON only:
       });
     }
     const parsed = JSON.parse(match[0]) as {
-      staffingBio?: string;
-      weinbergOpener?: string;
-      collectNext?: string[];
+      staffingBio?: unknown;
+      weinbergOpener?: unknown;
+      collectNext?: unknown;
     };
+    const str = (v: unknown) => (typeof v === "string" ? v : "");
     return json({
       ok: true,
       configured: true,
       provider: "grok",
       dossier: {
         ...dossier,
-        staffingBio: (parsed.staffingBio || dossier.staffingBio || "").trim(),
-        weinbergOpener: (parsed.weinbergOpener || dossier.weinbergOpener || "").trim(),
+        staffingBio: (str(parsed.staffingBio) || dossier.staffingBio || "").trim(),
+        weinbergOpener: (str(parsed.weinbergOpener) || dossier.weinbergOpener || "").trim(),
         collectNext: Array.isArray(parsed.collectNext) ? parsed.collectNext.map(String) : dossier.collectNext,
         provider: "grok",
         builtAt: new Date().toISOString(),

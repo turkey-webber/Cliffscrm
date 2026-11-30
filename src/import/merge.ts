@@ -8,14 +8,53 @@ import {
 import type { DropFileMeta, ImportBatchResult, ImportRole, ParsedTable, RecallFact } from "./types";
 import { selectNewestByRole } from "./newest";
 import { parseBrowserFile, parseFileBytes } from "./parse";
+import { col } from "./columns";
+import { normalizeDate } from "../dates";
+import { todayIso } from "../wrapup";
 
-function col(headers: string[], row: string[], names: string[]): string {
-  for (const name of names) {
-    const idx = headers.findIndex((h) => h === name || h.includes(name));
-    if (idx >= 0 && row[idx]) return row[idx].trim();
+type Research = Company["research"][number];
+
+/** Stable id so re-importing the same fact never creates a second copy. */
+export function factId(role: string, companyHint: string, fact: string): string {
+  const s = `${role}|${companyHint.toLowerCase().trim()}|${fact.trim()}`;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
   }
-  return "";
+  return `fact-${(h >>> 0).toString(36)}`;
 }
+
+/** Append research, skipping entries whose source + fact are already on file. */
+export function mergeResearch(existing: Research[], incoming: Research[]): Research[] {
+  const seen = new Set(existing.map((r) => `${r.source}|${r.fact}`));
+  const out = existing.slice();
+  for (const r of incoming) {
+    const key = `${r.source}|${r.fact}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+  }
+  return out;
+}
+
+/** Append note lines that are not already present. */
+export function mergeNotes(existing: string, incoming: string): string {
+  const have = new Set(existing.split("\n").map((l) => l.trim()).filter(Boolean));
+  const add: string[] = [];
+  for (const raw of incoming.split("\n")) {
+    const l = raw.trim();
+    if (!l || have.has(l)) continue;
+    have.add(l);
+    add.push(l);
+  }
+  return [existing, ...add].filter(Boolean).join("\n");
+}
+
+const STATUS_BADGES: CompanyBadge[] = ["first-year", "missing", "active", "prospect"];
+
+/** Contact Summary rows whose type/status column actually stated a status. */
+const explicitStatus = new WeakSet<Company>();
 
 function badgesFromRow(headers: string[], row: string[]): CompanyBadge[] {
   const badges: CompanyBadge[] = [];
@@ -38,7 +77,6 @@ function badgesFromRow(headers: string[], row: string[]): CompanyBadge[] {
       /* keep missing; is2x() treats first-year + missing specially via lastBilled */
     }
   }
-  if (!badges.length) badges.push("prospect");
   return badges;
 }
 
@@ -171,7 +209,7 @@ function companiesFromContactSummary(table: ParsedTable, fileName: string): { co
       if (fact) {
         research.push({
           source: source.split(";")[0].trim().slice(0, 120),
-          date: new Date().toISOString().slice(0, 10),
+          date: todayIso(),
           fact: fact.slice(0, 500),
         });
       }
@@ -179,6 +217,7 @@ function companiesFromContactSummary(table: ParsedTable, fileName: string): { co
 
     const openContact = col(table.headers, row, ["open contact"]).toLowerCase();
     const badges = badgesFromRow(table.headers, row);
+    const statusStated = badges.some((b) => STATUS_BADGES.includes(b));
     if (/^(y|yes|true|1|open)$/i.test(openContact) && !badges.includes("missing")) {
       badges.push("missing");
     }
@@ -191,7 +230,7 @@ function companiesFromContactSummary(table: ParsedTable, fileName: string): { co
       }
     }
 
-    companies.push({
+    const company: Company = {
       id: slugId(name),
       name,
       city,
@@ -201,15 +240,17 @@ function companiesFromContactSummary(table: ParsedTable, fileName: string): { co
       contactTitle,
       territory,
       badges: badges.length ? badges : (["prospect"] as CompanyBadge[]),
-      lastBilled: lastBilled || undefined,
-      lastContacted: lastContacted || undefined,
-      nextTouch: nextTouch || undefined,
+      lastBilled: normalizeDate(lastBilled) || lastBilled || undefined,
+      lastContacted: normalizeDate(lastContacted),
+      nextTouch: normalizeDate(nextTouch),
       research,
       notes: notes || `Import · ${fileName}`,
       blitzState: "open",
       inBook: true,
       fromContactSummary: !isTerritoryLeads,
-    });
+    };
+    if (statusStated) explicitStatus.add(company);
+    companies.push(company);
   }
   return { companies, skipped };
 }
@@ -296,7 +337,7 @@ function companiesFromPlannerText(text: string, fileName: string): Company[] {
 function factsFromInboxTable(table: ParsedTable, fileName: string, role: ImportRole): RecallFact[] {
   if (!table.headers.length) return [];
   const facts: RecallFact[] = [];
-  const date = new Date().toISOString().slice(0, 10);
+  const date = todayIso();
   for (const row of table.rows) {
     const companyHint = col(table.headers, row, ["company name", "company", "account"]);
     const fact = col(table.headers, row, ["notes", "fact", "note", "comments", "hiring signal"]);
@@ -304,7 +345,7 @@ function factsFromInboxTable(table: ParsedTable, fileName: string, role: ImportR
     const checked = col(table.headers, row, ["date checked", "scheduled date", "scheduled date/time"]) || date;
     if (!companyHint || !fact || fact.length < 8) continue;
     facts.push({
-      id: `fact-${Math.random().toString(36).slice(2, 9)}`,
+      id: factId(role, companyHint, fact.slice(0, 500)),
       companyHint,
       fact: fact.slice(0, 500),
       source: source.split(";")[0].trim().slice(0, 160),
@@ -317,7 +358,7 @@ function factsFromInboxTable(table: ParsedTable, fileName: string, role: ImportR
 
 function factsFromText(text: string, fileName: string, role: ImportRole): RecallFact[] {
   const facts: RecallFact[] = [];
-  const date = new Date().toISOString().slice(0, 10);
+  const date = todayIso();
   const lines = text
     .split(/\n+/)
     .map((l) => l.trim())
@@ -331,7 +372,7 @@ function factsFromText(text: string, fileName: string, role: ImportRole): Recall
     const fact = line.replace(/^[-*•]\s*/, "").trim();
     if (fact.length < 8) continue;
     facts.push({
-      id: `fact-${Math.random().toString(36).slice(2, 9)}`,
+      id: factId(role, companyHint, fact),
       companyHint,
       fact,
       source: fileName,
@@ -341,7 +382,7 @@ function factsFromText(text: string, fileName: string, role: ImportRole): Recall
   }
   if (!facts.length && text.trim().length > 40) {
     facts.push({
-      id: `fact-${Math.random().toString(36).slice(2, 9)}`,
+      id: factId(role, companyHint, text.trim().slice(0, 400)),
       companyHint,
       fact: text.trim().slice(0, 400),
       source: fileName,
@@ -354,6 +395,13 @@ function factsFromText(text: string, fileName: string, role: ImportRole): Recall
 
 function mergeBookRecord(existing: Company | undefined, incoming: Company): Company {
   if (!existing) return { ...incoming, inBook: true, fromContactSummary: true };
+  // Status badges come from the newest export when it states one (a re-billed
+  // "missing" client becomes "active"); jackpot and other flags accumulate.
+  const badges = explicitStatus.has(incoming)
+    ? Array.from(
+        new Set([...existing.badges.filter((b) => !STATUS_BADGES.includes(b)), ...incoming.badges]),
+      )
+    : Array.from(new Set([...existing.badges, ...incoming.badges]));
   return {
     ...existing,
     ...incoming,
@@ -365,15 +413,18 @@ function mergeBookRecord(existing: Company | undefined, incoming: Company): Comp
     contactTitle: incoming.contactTitle || existing.contactTitle,
     territory: incoming.territory || existing.territory,
     lastBilled: incoming.lastBilled || existing.lastBilled,
-    notes: [existing.notes, incoming.notes].filter(Boolean).join("\n"),
-    research: [...existing.research, ...incoming.research],
-    badges: Array.from(new Set([...existing.badges, ...incoming.badges])),
+    lastContacted: incoming.lastContacted || existing.lastContacted,
+    notes: mergeNotes(existing.notes, incoming.notes),
+    research: mergeResearch(existing.research, incoming.research),
+    timeline: existing.timeline,
+    badges,
     blitzState: existing.blitzState,
     lockedBy: existing.lockedBy,
     lockUntil: existing.lockUntil,
     lastResult: existing.lastResult,
     lastScore: existing.lastScore,
     lastCaller: existing.lastCaller,
+    hitList: existing.hitList,
     // Q4 Sales Planner locks — Contact Summary / ZoomInfo enrich but never clear planner fields
     plannerOrder: existing.plannerOrder,
     fromPlanner: existing.fromPlanner,
@@ -401,7 +452,7 @@ function applyZoomInfoPeople(
   const fileCompany = fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
   let next = book.slice();
   let updated = 0;
-  const date = new Date().toISOString().slice(0, 10);
+  const date = todayIso();
 
   for (const row of table.rows) {
     const first = col(table.headers, row, ["first name", "first"]);
@@ -462,7 +513,7 @@ function applyZoomInfoPeople(
       next.push(shell);
       updated++;
       facts.push({
-        id: `fact-zi-${Math.random().toString(36).slice(2, 9)}`,
+        id: factId("zoominfo_people", companyName, factBits.slice(0, 400)),
         companyHint: companyName,
         fact: factBits.slice(0, 400),
         source: `ZoomInfo · ${fileName}`,
@@ -472,6 +523,10 @@ function applyZoomInfoPeople(
       continue;
     }
 
+    const ziFact = { source: `ZoomInfo · ${fileName}`, date, fact: factBits.slice(0, 500) };
+    if (hit.research.some((r) => r.source === ziFact.source && r.fact === ziFact.fact)) {
+      continue; // same ZoomInfo row already imported
+    }
     next = next.map((c) => {
       if (c.id !== hit!.id) return c;
       const locked = Boolean(c.fromPlanner || c.plannerOrder != null);
@@ -481,10 +536,7 @@ function applyZoomInfoPeople(
         contactName: c.contactName || person,
         contactTitle: c.contactTitle || title,
         phone: c.phone || phone,
-        research: [
-          ...c.research,
-          { source: `ZoomInfo · ${fileName}`, date, fact: factBits.slice(0, 500) },
-        ],
+        research: mergeResearch(c.research, [ziFact]),
         timeline: [
           ...(c.timeline || []),
           {
@@ -495,14 +547,12 @@ function applyZoomInfoPeople(
             detail: locked ? "Q4 appointment preserved" : title || undefined,
           },
         ],
-        notes: [c.notes, !c.contactName ? `ZoomInfo contact: ${person}` : ""]
-          .filter(Boolean)
-          .join("\n"),
+        notes: c.contactName ? c.notes : mergeNotes(c.notes, `ZoomInfo contact: ${person}`),
       };
     });
     updated++;
     facts.push({
-      id: `fact-zi-${Math.random().toString(36).slice(2, 9)}`,
+      id: factId("zoominfo_people", hit.name, factBits.slice(0, 400)),
       companyHint: hit.name,
       fact: factBits.slice(0, 400),
       source: `ZoomInfo · ${fileName}`,
@@ -535,7 +585,7 @@ function applyPlannerToBook(book: Company[], stops: Company[]): Company[] {
         phone: matched.phone || stop.phone,
         contactName: matched.contactName || stop.contactName,
         contactTitle: matched.contactTitle || stop.contactTitle,
-        notes: [matched.notes, stop.notes].filter(Boolean).join("\n"),
+        notes: mergeNotes(matched.notes, stop.notes),
         blitzState: matched.blitzState === "called" || matched.blitzState === "dnc" ? matched.blitzState : "open",
       };
       byKey.set(key, next);
@@ -549,19 +599,28 @@ function applyPlannerToBook(book: Company[], stops: Company[]): Company[] {
   return Array.from(byKey.values());
 }
 
+/** A fact belongs to a company only when one name contains the other as whole words. */
+export function factMatchesCompany(companyName: string, hint: string): boolean {
+  const key = normalizeCompanyName(companyName);
+  const h = normalizeCompanyName(hint);
+  if (!key || !h) return false;
+  if (key === h) return true;
+  const shorter = key.length <= h.length ? key : h;
+  const longer = shorter === key ? h : key;
+  // Single short words ("steel", "home") are too generic to match on their own.
+  if (shorter.length < 4) return false;
+  return ` ${longer} `.includes(` ${shorter} `);
+}
+
 function applyFacts(companies: Company[], facts: RecallFact[]): Company[] {
   return companies.map((c) => {
-    const key = normalizeCompanyName(c.name);
-    const matched = facts.filter((f) => {
-      const hint = normalizeCompanyName(f.companyHint);
-      return key.includes(hint) || hint.includes(key) || hint.split(/\s+/).some((w) => w.length > 3 && key.includes(w));
-    });
+    const matched = facts.filter((f) => factMatchesCompany(c.name, f.companyHint));
     if (!matched.length) return c;
-    const research = [
-      ...c.research,
-      ...matched.map((f) => ({ source: f.source, date: f.date, fact: f.fact })),
-    ];
-    return { ...c, research };
+    const research = mergeResearch(
+      c.research,
+      matched.map((f) => ({ source: f.source, date: f.date, fact: f.fact })),
+    );
+    return research.length === c.research.length ? c : { ...c, research };
   });
 }
 
@@ -657,6 +716,13 @@ export function ingestParsed(
     else if (item.table.text) facts.push(...factsFromText(item.table.text, item.meta.name, role));
   }
 
+  const knownIds = new Set(existingFacts.map((f) => f.id));
+  const newFacts = facts.filter((f) => {
+    if (knownIds.has(f.id)) return false;
+    knownIds.add(f.id);
+    return true;
+  });
+  facts = newFacts;
   const merged = applyFacts(book, [...existingFacts, ...facts]);
   const stamp = new Date().toLocaleString("en-US", { timeZone: "America/Chicago" });
   const parts = [
@@ -684,6 +750,8 @@ export async function ingestBrowserFiles(
   existingCompanies: Company[],
   existingFacts: RecallFact[],
   classify: (name: string, mime: string, text: string) => ImportRole,
+  /** Read the book after parsing finishes, so edits made meanwhile are kept. */
+  latestCompanies?: () => Company[],
 ): Promise<ImportBatchResult> {
   const list = Array.from(files);
   const items: IngestItem[] = [];
@@ -704,7 +772,7 @@ export async function ingestBrowserFiles(
       table,
     });
   }
-  return ingestParsed(items, existingCompanies, existingFacts);
+  return ingestParsed(items, latestCompanies ? latestCompanies() : existingCompanies, existingFacts);
 }
 
 export async function ingestDrivePayload(
@@ -719,6 +787,8 @@ export async function ingestDrivePayload(
   existingCompanies: Company[],
   existingFacts: RecallFact[],
   classify: (name: string, mime: string, text: string) => ImportRole,
+  /** Read the book after parsing finishes, so edits made meanwhile are kept. */
+  latestCompanies?: () => Company[],
 ): Promise<ImportBatchResult> {
   const items: IngestItem[] = [];
   for (const f of files) {
@@ -740,5 +810,5 @@ export async function ingestDrivePayload(
       table,
     });
   }
-  return ingestParsed(items, existingCompanies, existingFacts);
+  return ingestParsed(items, latestCompanies ? latestCompanies() : existingCompanies, existingFacts);
 }
